@@ -192,8 +192,13 @@ class InstallOnLinuxTests(unittest.TestCase):
             self.assertEqual(len(apps), 1)
             self.assertEqual(apps[0]["slug"], "quick-calc")
 
+            cache_file = fake_home / ".cache" / "icon-cache.kcache"
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_bytes(b"stale-kde-cache")
+
             removed = install_on_linux.uninstall_app("quick-calc", env, home=fake_home)
             self.assertTrue(removed)
+            self.assertFalse(cache_file.exists())
             self.assertFalse(wrapper.exists())
             self.assertFalse(start_menu.exists())
             self.assertFalse(desktop_shortcut.exists())
@@ -301,6 +306,83 @@ class InstallOnLinuxTests(unittest.TestCase):
                 analysis.recommended_icon[0].relative_to(extracted),
                 Path("resources/app/resources/linux/code.png"),
             )
+
+    def test_qt_icon_picker_preview_sidebar(self) -> None:
+        try:
+            from PyQt6 import QtWidgets
+        except ImportError:
+            self.skipTest("PyQt6 not installed")
+
+        import install_on_linux_gui
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            extracted = Path(tmp) / "extracted"
+            linux_dir = extracted / "resources" / "app" / "resources" / "linux"
+            ext_dir = extracted / "resources" / "app" / "extensions" / "git"
+            linux_dir.mkdir(parents=True)
+            ext_dir.mkdir(parents=True)
+
+            code_png = linux_dir / "code.png"
+            code_png.write_bytes(make_minimal_png(128, 128))
+            git_svg = ext_dir / "icon.svg"
+            git_svg.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><circle cx="32" cy="32" r="24" fill="blue"/></svg>',
+                encoding="utf-8",
+            )
+
+            icons = [(code_png, (128, 128)), (git_svg, None)]
+            dlg = install_on_linux_gui.build_qt_icon_picker_dialog(extracted, icons, Path(tmp))
+
+            self.assertEqual(dlg.list_widget.count(), 2)
+            self.assertIn("code.png", dlg.meta_label.text())
+            self.assertFalse(dlg.preview_box.pixmap().isNull())
+
+            dlg.list_widget.setCurrentRow(1)
+            app.processEvents()
+            self.assertIn("icon.svg", dlg.meta_label.text())
+            self.assertFalse(dlg.preview_box.pixmap().isNull())
+
+            dlg._apply_filter("code")
+            self.assertFalse(dlg.list_widget.item(0).isHidden())
+            self.assertTrue(dlg.list_widget.item(1).isHidden())
+
+            dlg._accept_current()
+            self.assertEqual(dlg.selected_value, "resources/app/resources/linux/code.png")
+            dlg.close()
+
+    def test_large_1080_png_resized_for_hicolor(self) -> None:
+        env = install_on_linux.detect_environment()
+        if env.default_type != "deb":
+            self.skipTest("Not running on a Debian/Ubuntu host with dpkg-deb")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tar_path = tmp_path / "bigicon-1.0.0.tar.gz"
+            with tarfile.open(tar_path, "w:gz") as tf:
+                add_tar_bytes(tf, "bigicon/bigicon", b"#!/bin/sh\necho ok\n", mode=0o755)
+                add_tar_bytes(tf, "bigicon/resources/linux/code.png", make_minimal_png(1080, 1080))
+
+            out_deb = tmp_path / "bigicon.deb"
+            install_on_linux.run_install_or_convert(
+                archive_path=tar_path,
+                mode="deb",
+                install_deb=False,
+                output_deb=out_deb,
+                name_override=None,
+                version_override=None,
+                exec_override=None,
+                icon_override=None,
+                create_start_menu=True,
+                create_desktop=False,
+            )
+            contents = subprocess.run(["dpkg-deb", "-c", str(out_deb)], capture_output=True, text=True, check=True)
+            self.assertIn("./usr/share/icons/hicolor/512x512/apps/bigicon.png", contents.stdout)
+            self.assertIn("./usr/share/icons/hicolor/256x256/apps/bigicon.png", contents.stdout)
+            self.assertIn("./usr/share/icons/hicolor/128x128/apps/bigicon.png", contents.stdout)
+            self.assertIn("./usr/share/pixmaps/bigicon.png", contents.stdout)
 
 
 if __name__ == "__main__":

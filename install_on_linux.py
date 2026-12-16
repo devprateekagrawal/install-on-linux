@@ -620,6 +620,7 @@ def find_icons(
             "webview",
             "media",
             "coverage",
+            "out",
         }
         in_noisy_dir = any(p in noisy_dirs for p in parts_lower)
         if in_noisy_dir:
@@ -775,6 +776,58 @@ def generate_fallback_svg_icon(app_name: str, dest_dir: Path, slug: str) -> Path
     return out
 
 
+def install_png_into_hicolor(
+    icon_src: Path,
+    dims: Optional[tuple[int, int]],
+    hicolor_root: Path,
+    slug: str,
+) -> Path:
+    """Install a PNG into standard hicolor directories, resizing >512px icons cleanly.
+
+    Ubuntu/Debian's hicolor index.theme caps [512x512/apps] at MaxSize=512, so a
+    1024x1024 or 1080x1080 PNG placed unmodified in 512x512/apps can fail to render.
+    """
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(icon_src) as img:
+            rgba = img.convert("RGBA")
+            w, h = rgba.size
+            max_dim = max(w, h)
+            if max_dim >= 512:
+                target_sizes = (512, 256, 128)
+            else:
+                nearest = min(HICOLOR_STANDARD_SIZES, key=lambda s: abs(s - max_dim))
+                target_sizes = (nearest,)
+
+            primary_dest: Optional[Path] = None
+            for sz in target_sizes:
+                dest = hicolor_root / f"{sz}x{sz}" / "apps" / f"{slug}.png"
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if w == sz and h == sz:
+                    rgba.save(dest, format="PNG")
+                else:
+                    canvas = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
+                    resized = rgba.copy()
+                    resized.thumbnail((sz, sz), Image.Resampling.LANCZOS)
+                    ox = (sz - resized.width) // 2
+                    oy = (sz - resized.height) // 2
+                    canvas.paste(resized, (ox, oy), resized)
+                    canvas.save(dest, format="PNG")
+                os.chmod(dest, 0o644)
+                if primary_dest is None or sz == 256:
+                    primary_dest = dest
+            assert primary_dest is not None
+            return primary_dest
+    except Exception:
+        sub = icon_hicolor_subpath(icon_src, dims, slug)
+        dest = hicolor_root / sub
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(icon_src, dest)
+        os.chmod(dest, 0o644)
+        return dest
+
+
 def icon_hicolor_subpath(icon_path: Path, dims: Optional[tuple[int, int]], slug: str) -> Path:
     """Choose the appropriate hicolor relative subpath (e.g. scalable/apps/app.svg)."""
     ext = icon_path.suffix.lower()
@@ -804,8 +857,19 @@ def validate_desktop_file(path: Path, env: DistroInfo) -> tuple[bool, str]:
     return False, (res.stdout + "\n" + res.stderr).strip()
 
 
-def refresh_desktop_caches(applications_dir: Path, icons_dir: Optional[Path], env: DistroInfo) -> None:
-    """Refresh Start Menu / icon caches (best-effort, non-fatal)."""
+def refresh_desktop_caches(
+    applications_dir: Path,
+    icons_dir: Optional[Path],
+    env: DistroInfo,
+    home: Optional[Path] = None,
+) -> None:
+    """Refresh Start Menu / icon caches and clear stale KDE icon cache (best-effort)."""
+    base_home = home or Path.home()
+    kcache = base_home / ".cache" / "icon-cache.kcache"
+    try:
+        kcache.unlink(missing_ok=True)
+    except OSError:
+        pass
     if env.has_update_desktop_db and applications_dir.is_dir():
         subprocess.run(
             ["update-desktop-database", "-q", str(applications_dir)],
@@ -912,14 +976,23 @@ def build_deb_package(
         if icon_choice:
             icon_src, dims = icon_choice
             ext = icon_src.suffix.lower()
-            if ext in (".svg", ".png"):
-                sub = icon_hicolor_subpath(icon_src, dims, slug)
-                icon_dest = stage / "usr" / "share" / "icons" / "hicolor" / sub
+            hicolor_root = stage / "usr" / "share" / "icons" / "hicolor"
+            if ext == ".svg":
+                icon_dest = hicolor_root / icon_hicolor_subpath(icon_src, dims, slug)
+                icon_dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(icon_src, icon_dest)
+                os.chmod(icon_dest, 0o644)
+            elif ext == ".png":
+                icon_dest = install_png_into_hicolor(icon_src, dims, hicolor_root, slug)
+                pixmap_dest = stage / "usr" / "share" / "pixmaps" / f"{slug}.png"
+                pixmap_dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(icon_dest, pixmap_dest)
+                os.chmod(pixmap_dest, 0o644)
             else:
                 icon_dest = stage / "usr" / "share" / "pixmaps" / f"{slug}{ext}"
-            icon_dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(icon_src, icon_dest)
-            os.chmod(icon_dest, 0o644)
+                icon_dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(icon_src, icon_dest)
+                os.chmod(icon_dest, 0o644)
             icon_name_for_desktop = slug
 
         desktop_content = render_desktop_entry(
@@ -1076,15 +1149,21 @@ def install_direct_setup(
     if icon_choice:
         icon_src, dims = icon_choice
         ext = icon_src.suffix.lower()
-        if ext in (".svg", ".png"):
+        if ext == ".svg":
             icon_dest_path = icons_base / icon_hicolor_subpath(icon_src, dims, slug)
-            icon_value = slug
+            icon_dest_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(icon_src, icon_dest_path)
+            os.chmod(icon_dest_path, 0o644)
+            icon_value = str(icon_dest_path)
+        elif ext == ".png":
+            icon_dest_path = install_png_into_hicolor(icon_src, dims, icons_base, slug)
+            icon_value = str(icon_dest_path)
         else:
             icon_dest_path = pixmaps_dir / f"{slug}{ext}"
+            icon_dest_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(icon_src, icon_dest_path)
+            os.chmod(icon_dest_path, 0o644)
             icon_value = str(icon_dest_path)
-        icon_dest_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(icon_src, icon_dest_path)
-        os.chmod(icon_dest_path, 0o644)
 
     desktop_content = render_desktop_entry(
         meta=analysis.desktop_meta,
@@ -1123,7 +1202,7 @@ def install_direct_setup(
     }
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-    refresh_desktop_caches(apps_dir, icons_base, env)
+    refresh_desktop_caches(apps_dir, icons_base, env, home=home)
 
     return {
         "mode": "setup",
@@ -1200,6 +1279,7 @@ def uninstall_app(slug: str, env: DistroInfo, home: Optional[Path] = None, use_p
             base_home / ".local" / "share" / "applications",
             base_home / ".local" / "share" / "icons" / "hicolor",
             env,
+            home=home,
         )
         return True
 
@@ -1213,7 +1293,23 @@ def uninstall_app(slug: str, env: DistroInfo, home: Optional[Path] = None, use_p
         else:
             raise RuntimeError("Root privileges required to uninstall .deb package.")
         res = subprocess.run([*prefix, "apt-get", "remove", "-y", slug], check=False)
-        return res.returncode == 0
+        if res.returncode == 0:
+            if env.desktop_dir.is_dir():
+                for df in env.desktop_dir.glob("*.desktop"):
+                    try:
+                        txt = df.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
+                    if f"Exec=/usr/local/bin/{slug}" in txt:
+                        df.unlink(missing_ok=True)
+            refresh_desktop_caches(
+                Path("/usr/share/applications"),
+                Path("/usr/share/icons/hicolor"),
+                env,
+                home=home,
+            )
+            return True
+        return False
 
     return False
 
