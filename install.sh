@@ -41,11 +41,25 @@ echo "  KDE GUI wizard     : ${BIN_DIR}/install-on-linux-gui"
 echo "  Dolphin right-click: ${KIO_SERVICEMENU_DIR}/install-on-linux-servicemenu.desktop"
 echo "  Start Menu launcher: ${APPS_DIR}/install-on-linux-gui.desktop"
 
+if [[ "${1:-}" == "--system" ]]; then
+  sudo ln -sf "${SCRIPT_DIR}/install_on_linux.py" /usr/local/bin/install-on-linux
+  sudo ln -sf "${SCRIPT_DIR}/install_on_linux_gui.py" /usr/local/bin/install-on-linux-gui
+  echo "  System CLI links   : /usr/local/bin/install-on-linux, /usr/local/bin/install-on-linux-gui"
+fi
+
 case ":${PATH}:" in
   *":${BIN_DIR}:"*) ;;
   *)
-    echo ""
-    echo "Tip: ${BIN_DIR} is not in your current PATH."
-    echo "Run: echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc && source ~/.bashrc"
+    BASHRC="${HOME}/.bashrc"
+    PATH_LINE='export PATH="$HOME/.local/bin:$PATH"'
+    if [[ ! -f "${BASHRC}" ]] || ! grep -Fq '.local/bin' "${BASHRC}"; then
+      printf '\n# Added by install-on-linux\n%s\n' "${PATH_LINE}" >> "${BASHRC}"
+      echo ""
+      echo "Added ~/.local/bin to ${BASHRC}."
+      echo "Run: source ~/.bashrc   (or open a new terminal), then try: install-on-linux -h"
+    else
+      echo ""
+      echo "Run: source ~/.bashrc   (or open a new terminal) to refresh PATH, then try: install-on-linux -h"
+    fi
     ;;
 esac
