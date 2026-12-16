@@ -870,6 +870,13 @@ def refresh_desktop_caches(
         kcache.unlink(missing_ok=True)
     except OSError:
         pass
+    cache_dir = base_home / ".cache"
+    if cache_dir.is_dir():
+        for sycoca in cache_dir.glob("ksycoca*"):
+            try:
+                sycoca.unlink(missing_ok=True)
+            except OSError:
+                pass
     if env.has_update_desktop_db and applications_dir.is_dir():
         subprocess.run(
             ["update-desktop-database", "-q", str(applications_dir)],
@@ -1146,6 +1153,10 @@ def install_direct_setup(
 
     icon_dest_path: Optional[Path] = None
     icon_value = "application-x-executable"
+    for old_ic in icons_base.glob(f"*/apps/{slug}.*"):
+        old_ic.unlink(missing_ok=True)
+    for old_px in pixmaps_dir.glob(f"{slug}.*"):
+        old_px.unlink(missing_ok=True)
     if icon_choice:
         icon_src, dims = icon_choice
         ext = icon_src.suffix.lower()
@@ -1294,6 +1305,10 @@ def uninstall_app(slug: str, env: DistroInfo, home: Optional[Path] = None, use_p
             raise RuntimeError("Root privileges required to uninstall .deb package.")
         res = subprocess.run([*prefix, "apt-get", "remove", "-y", slug], check=False)
         if res.returncode == 0:
+            # Also remove any user-level overrides from an earlier 'setup' install
+            (base_home / ".local" / "share" / "applications" / f"{slug}.desktop").unlink(missing_ok=True)
+            for old_ic in (base_home / ".local" / "share" / "icons" / "hicolor").glob(f"*/apps/{slug}.*"):
+                old_ic.unlink(missing_ok=True)
             if env.desktop_dir.is_dir():
                 for df in env.desktop_dir.glob("*.desktop"):
                     try:
