@@ -388,6 +388,24 @@ def run_gui(archive_path: Optional[Path], preset_mode: Optional[str] = None) -> 
                 return 0
             chosen_name = name_res.stdout.strip() or default_name
 
+            suggested_cat = install_on_linux.suggest_category(chosen_name, analysis.desktop_meta.categories)
+            cat_items: list[str] = []
+            ordered_cats = sorted(
+                install_on_linux.START_MENU_CATEGORIES,
+                key=lambda pair: 0 if pair[1] == suggested_cat else 1,
+            )
+            for label, cat_val in ordered_cats:
+                display = f"{label} (Recommended)" if cat_val == suggested_cat else label
+                cat_items.extend([cat_val, display])
+            cat_res = _kdialog(
+                "--menu",
+                f"Choose which Start Menu folder to put '{chosen_name}' in:",
+                *cat_items,
+            )
+            if cat_res.returncode != 0:
+                return 0
+            chosen_category = cat_res.stdout.strip() or suggested_cat
+
             chosen_exec: Optional[str] = None
             if len(exec_rels) > 1:
                 exec_args: list[str] = []
@@ -450,6 +468,7 @@ def run_gui(archive_path: Optional[Path], preset_mode: Optional[str] = None) -> 
                 icon_override=chosen_icon,
                 create_start_menu=True,
                 create_desktop=False,
+                category_override=chosen_category,
             )
             _kdialog(
                 "--msgbox",
@@ -468,6 +487,7 @@ def run_gui(archive_path: Optional[Path], preset_mode: Optional[str] = None) -> 
                 create_start_menu=True,
                 create_desktop=create_desktop,
                 use_pkexec=True,
+                category_override=chosen_category,
             )
             _kdialog(
                 "--msgbox",
@@ -490,6 +510,7 @@ def run_gui(archive_path: Optional[Path], preset_mode: Optional[str] = None) -> 
                 icon_override=chosen_icon,
                 create_start_menu=True,
                 create_desktop=create_desktop,
+                category_override=chosen_category,
             )
             _kdialog(
                 "--msgbox",

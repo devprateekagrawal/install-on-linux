@@ -59,6 +59,75 @@ IGNORED_EXEC_NAMES = {
 
 HICOLOR_STANDARD_SIZES = (16, 22, 24, 32, 48, 64, 96, 128, 192, 256, 512)
 
+START_MENU_CATEGORIES: list[tuple[str, str]] = [
+    ("Development", "Development;"),
+    ("Utilities", "Utility;"),
+    ("Internet", "Network;"),
+    ("Graphics", "Graphics;"),
+    ("Multimedia", "AudioVideo;"),
+    ("Office", "Office;"),
+    ("Games", "Game;"),
+    ("Science & Math", "Science;Education;"),
+    ("System", "System;"),
+]
+
+_CATEGORY_ALIASES: dict[str, str] = {
+    "development": "Development;",
+    "dev": "Development;",
+    "ide": "Development;",
+    "programming": "Development;",
+    "utilities": "Utility;",
+    "utility": "Utility;",
+    "accessories": "Utility;",
+    "internet": "Network;",
+    "network": "Network;",
+    "web": "Network;",
+    "graphics": "Graphics;",
+    "multimedia": "AudioVideo;",
+    "audiovideo": "AudioVideo;",
+    "audio": "AudioVideo;",
+    "video": "AudioVideo;",
+    "office": "Office;",
+    "games": "Game;",
+    "game": "Game;",
+    "science": "Science;Education;",
+    "math": "Science;Education;",
+    "science & math": "Science;Education;",
+    "education": "Science;Education;",
+    "system": "System;",
+}
+
+
+def normalize_category(raw: str) -> str:
+    """Convert a friendly Start Menu folder name or raw FreeDesktop category into a valid Categories= value."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return "Utility;"
+    mapped = _CATEGORY_ALIASES.get(cleaned.lower())
+    if mapped:
+        return mapped
+    if not cleaned.endswith(";"):
+        cleaned += ";"
+    return cleaned
+
+
+def suggest_category(app_name: str, existing: str = "") -> str:
+    """Suggest the best Start Menu category based on existing .desktop or app name."""
+    if existing and existing.strip() and existing.strip() != "Utility;":
+        return existing.strip()
+    low = app_name.lower()
+    if any(tok in low for tok in ("ide", "code", "studio", "dev", "git", "sdk", "editor")):
+        return "Development;"
+    if any(tok in low for tok in ("browser", "discord", "slack", "telegram", "mail", "zoom")):
+        return "Network;"
+    if any(tok in low for tok in ("blender", "gimp", "krita", "inkscape", "pixel", "draw")):
+        return "Graphics;"
+    if any(tok in low for tok in ("vlc", "obs", "music", "spotify", "audio", "video")):
+        return "AudioVideo;"
+    if any(tok in low for tok in ("game", "steam", "lutris", "godot")):
+        return "Game;"
+    return "Utility;"
+
 
 @dataclasses.dataclass
 class DistroInfo:
@@ -656,6 +725,7 @@ def inspect_extracted_dir(
     strip_top_dir: Optional[str],
     name_override: Optional[str] = None,
     version_override: Optional[str] = None,
+    category_override: Optional[str] = None,
 ) -> ArchiveAnalysis:
     """Analyze an extracted directory for executables, icons, and metadata."""
     slug, app_name, version = infer_name_and_version(archive_path)
@@ -682,11 +752,13 @@ def inspect_extracted_dir(
     meta = bundled_desktop or DesktopMetadata(
         name=app_name,
         comment=f"{app_name} (installed from {archive_path.name})",
-        categories="Utility;",
+        categories=suggest_category(app_name),
         terminal=False,
     )
     if name_override:
         meta.name = app_name
+    if category_override:
+        meta.categories = normalize_category(category_override)
     if not meta.comment:
         meta.comment = f"{meta.name} (installed from {archive_path.name})"
 
@@ -1362,6 +1434,7 @@ def run_install_or_convert(
     create_start_menu: bool,
     create_desktop: bool,
     use_pkexec: bool = False,
+    category_override: Optional[str] = None,
 ) -> dict[str, str]:
     """High-level orchestration used by both CLI and GUI."""
     if not archive_path.is_file():
@@ -1382,6 +1455,7 @@ def run_install_or_convert(
             strip_top_dir=strip_dir,
             name_override=name_override,
             version_override=version_override,
+            category_override=category_override,
         )
 
         if exec_override:
@@ -1499,6 +1573,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         p.add_argument("--version", help="Override version string (e.g. '1.2.3').")
         p.add_argument("--exec", dest="exec_rel", help="Relative path to main executable inside the archive.")
         p.add_argument("--icon", dest="icon_rel", help="Icon path inside the archive or a local .png/.svg file on disk.")
+        p.add_argument(
+            "--category",
+            help="Start Menu folder (e.g. Development, Utilities, Internet, Graphics, Office, Games, System).",
+        )
         p.add_argument("--no-desktop", action="store_true", help="Do not create a Desktop shortcut.")
         p.add_argument("--no-menu", action="store_true", help="Do not create a Start Menu entry (setup mode).")
 
@@ -1618,6 +1696,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 icon_override=args.icon_rel,
                 create_start_menu=not args.no_menu,
                 create_desktop=not args.no_desktop,
+                category_override=args.category,
             )
         elif args.command == "setup":
             res = run_install_or_convert(
@@ -1631,6 +1710,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 icon_override=args.icon_rel,
                 create_start_menu=not args.no_menu,
                 create_desktop=not args.no_desktop,
+                category_override=args.category,
             )
         else:  # auto (default)
             res = run_install_or_convert(
@@ -1644,6 +1724,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 icon_override=args.icon_rel,
                 create_start_menu=not args.no_menu,
                 create_desktop=not args.no_desktop,
+                category_override=args.category,
             )
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)

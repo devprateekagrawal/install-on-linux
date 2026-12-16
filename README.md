@@ -29,6 +29,9 @@ install-on-linux ~/Downloads/myapp-1.2.3-linux-x86_64.tar.gz
 # Create .deb AND install it (+ Start Menu & Desktop icon)
 install-on-linux ~/Downloads/myapp-1.2.3-linux-x86_64.tar.gz -i
 
+# Put the app into a specific Start Menu folder (Development, Internet, Graphics, Office, Games, System, Utilities)
+install-on-linux ~/Downloads/myapp-1.2.3-linux-x86_64.tar.gz -i --category Development
+
 # Override type explicitly (e.g. direct user setup without .deb / no sudo)
 install-on-linux ~/Downloads/myapp-1.2.3-linux-x86_64.tar.gz --type setup
 

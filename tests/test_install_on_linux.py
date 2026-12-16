@@ -384,6 +384,41 @@ class InstallOnLinuxTests(unittest.TestCase):
             self.assertIn("./usr/share/icons/hicolor/128x128/apps/bigicon.png", contents.stdout)
             self.assertIn("./usr/share/pixmaps/bigicon.png", contents.stdout)
 
+    def test_start_menu_category_selection(self) -> None:
+        self.assertEqual(install_on_linux.normalize_category("Development"), "Development;")
+        self.assertEqual(install_on_linux.normalize_category("Internet"), "Network;")
+        self.assertEqual(install_on_linux.normalize_category("Games"), "Game;")
+        self.assertEqual(install_on_linux.suggest_category("Antigravity IDE"), "Development;")
+
+        env = install_on_linux.detect_environment()
+        if env.default_type != "deb":
+            self.skipTest("Not running on a Debian/Ubuntu host with dpkg-deb")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tar_path = tmp_path / "mytool-1.0.0.tar.gz"
+            with tarfile.open(tar_path, "w:gz") as tf:
+                add_tar_bytes(tf, "mytool/mytool", b"#!/bin/sh\necho ok\n", mode=0o755)
+
+            out_deb = tmp_path / "mytool.deb"
+            install_on_linux.run_install_or_convert(
+                archive_path=tar_path,
+                mode="deb",
+                install_deb=False,
+                output_deb=out_deb,
+                name_override=None,
+                version_override=None,
+                exec_override=None,
+                icon_override=None,
+                create_start_menu=True,
+                create_desktop=False,
+                category_override="Development",
+            )
+            with tempfile.TemporaryDirectory() as ext_tmp:
+                subprocess.run(["dpkg-deb", "-x", str(out_deb), ext_tmp], check=True)
+                desktop_txt = (Path(ext_tmp) / "usr/share/applications/mytool.desktop").read_text(encoding="utf-8")
+                self.assertIn("Categories=Development;", desktop_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
