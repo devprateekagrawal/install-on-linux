@@ -66,9 +66,15 @@ def run_gui(archive_path: Optional[Path], preset_mode: Optional[str] = None) -> 
             strip_dir = install_on_linux.safe_extract_archive(archive_path, extracted)
             analysis = install_on_linux.inspect_extracted_dir(archive_path, extracted, strip_dir)
             exec_rels = [str(p.relative_to(extracted)) for p in analysis.executables]
+            icon_choices: list[tuple[str, str]] = []
+            for idx, (ic_p, dims) in enumerate(analysis.icons[:10]):
+                rel_ic = str(ic_p.relative_to(extracted))
+                dim_s = f" ({dims[0]}x{dims[1]})" if dims else ""
+                label = f"{rel_ic}{dim_s} (Recommended)" if idx == 0 else f"{rel_ic}{dim_s}"
+                icon_choices.append((rel_ic, label))
             default_name = analysis.app_name
             version = analysis.version
-            icon_rel = str(analysis.recommended_icon[0].relative_to(extracted)) if analysis.recommended_icon else "(none)"
+            icon_rel = icon_choices[0][0] if icon_choices else "(none)"
     except Exception as exc:
         _kdialog("--error", f"Failed to inspect archive:\n{exc}")
         return 1
@@ -128,7 +134,26 @@ def run_gui(archive_path: Optional[Path], preset_mode: Optional[str] = None) -> 
         chosen_exec = manual_ex.stdout.strip()
 
     chosen_icon: Optional[str] = None
-    if icon_rel == "(none)":
+    if len(icon_choices) > 1:
+        ic_args: list[str] = []
+        for rel_ic, label in icon_choices:
+            ic_args.extend([rel_ic, label])
+        ic_args.extend(["__browse__", "Browse for another icon file on your computer..."])
+        ic_res = _kdialog("--menu", "Multiple icons found inside archive. Select the app icon:", *ic_args)
+        if ic_res.returncode != 0:
+            return 0
+        sel_ic = ic_res.stdout.strip()
+        if sel_ic == "__browse__":
+            ic_file = _kdialog(
+                "--getopenfilename",
+                str(archive_path.parent),
+                "Icons (*.png *.svg *.ico *.xpm);;All Files (*)",
+            )
+            if ic_file.returncode == 0 and ic_file.stdout.strip():
+                chosen_icon = ic_file.stdout.strip()
+        elif sel_ic:
+            chosen_icon = sel_ic
+    elif icon_rel == "(none)":
         pick_ic = _kdialog(
             "--yesno",
             (

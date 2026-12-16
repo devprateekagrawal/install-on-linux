@@ -278,6 +278,30 @@ class InstallOnLinuxTests(unittest.TestCase):
             contents = subprocess.run(["dpkg-deb", "-c", str(out_deb)], capture_output=True, text=True, check=True)
             self.assertIn("./usr/share/icons/hicolor/128x128/apps/ext-icon-app.png", contents.stdout)
 
+    def test_prefers_linux_app_icon_over_extension_svgs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tar_path = tmp_path / "Antigravity-1.0.0.tar.gz"
+            with tarfile.open(tar_path, "w:gz") as tf:
+                add_tar_bytes(tf, "Antigravity/antigravity", b"\x7fELF", mode=0o755)
+                add_tar_bytes(tf, "Antigravity/resources/app/extensions/git/icon.svg", b"<svg></svg>")
+                add_tar_bytes(tf, "Antigravity/resources/app/node_modules/pkg/logo.svg", b"<svg></svg>")
+                add_tar_bytes(
+                    tf,
+                    "Antigravity/resources/app/resources/linux/code.png",
+                    make_minimal_png(512, 512),
+                )
+
+            extracted = tmp_path / "extracted"
+            strip_dir = install_on_linux.safe_extract_archive(tar_path, extracted)
+            analysis = install_on_linux.inspect_extracted_dir(tar_path, extracted, strip_dir)
+
+            self.assertIsNotNone(analysis.recommended_icon)
+            self.assertEqual(
+                analysis.recommended_icon[0].relative_to(extracted),
+                Path("resources/app/resources/linux/code.png"),
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

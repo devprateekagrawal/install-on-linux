@@ -579,6 +579,7 @@ def find_icons(
 
         rel = path.relative_to(root)
         depth = len(rel.parts) - 1
+        parts_lower = [p.lower() for p in rel.parts[:-1]]
         stem_lower = path.stem.lower()
         dims: Optional[tuple[int, int]] = _read_png_dimensions(path) if ext == ".png" else None
 
@@ -606,14 +607,38 @@ def find_icons(
         elif ext == ".ico":
             score += 5
 
+        noisy_dirs = {
+            "extensions",
+            "node_modules",
+            "locales",
+            "tests",
+            "test",
+            "docs",
+            "doc",
+            "samples",
+            "themes",
+            "webview",
+            "media",
+            "coverage",
+        }
+        in_noisy_dir = any(p in noisy_dirs for p in parts_lower)
+        if in_noisy_dir:
+            score -= 70
+
         if icon_hint and (stem_lower == icon_hint or icon_hint in stem_lower):
             score += 50
         if stem_lower == slug or slug in stem_lower:
             score += 40
         elif any(tok in stem_lower for tok in ("icon", "logo", "app")):
             score += 20
+        elif not in_noisy_dir and stem_lower in ("code", "electron"):
+            score += 25
 
-        if any(p.lower() in ("icons", "pixmaps", "share", "assets", "resources") for p in rel.parts[:-1]):
+        if parts_lower and parts_lower[-1] == "linux":
+            score += 45
+        if any(p in ("icons", "pixmaps", "hicolor", "scalable") for p in parts_lower):
+            score += 20
+        elif any(p in ("share", "assets", "resources") for p in parts_lower):
             score += 12
         if depth <= 1:
             score += 10
@@ -1462,6 +1487,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print("Other executables:")
                 for ex in info.executables[1:6]:
                     print(f"  - {ex.relative_to(extracted)}")
+            if len(info.icons) > 1:
+                print("Other icons:")
+                for ic_p, dims in info.icons[1:6]:
+                    dim_s = f" {dims[0]}x{dims[1]}" if dims else ""
+                    print(f"  - {ic_p.relative_to(extracted)}{dim_s}")
         return 0
 
     try:
