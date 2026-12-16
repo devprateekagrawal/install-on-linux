@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+*.deb
+.pytest_cache/
+.DS_Store

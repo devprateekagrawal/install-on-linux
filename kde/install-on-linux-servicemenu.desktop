@@ -1,0 +1,21 @@
+[Desktop Entry]
+Type=Service
+MimeType=application/x-compressed-tar;application/x-gzip;application/x-xz-compressed-tar;application/x-bzip-compressed-tar;application/x-zstd-compressed-tar;application/x-tar;
+Actions=InstallOnLinuxDebInstall;InstallOnLinuxDebOnly;InstallOnLinuxSetup;
+X-KDE-Priority=TopLevel
+X-KDE-Submenu=Install on Linux
+
+[Desktop Action InstallOnLinuxDebInstall]
+Name=Convert to .deb & Install (Start Menu & Desktop)
+Icon=system-software-install
+Exec=install-on-linux-gui --mode deb-install %f
+
+[Desktop Action InstallOnLinuxDebOnly]
+Name=Convert Archive to .deb Package
+Icon=application-x-deb
+Exec=install-on-linux-gui --mode deb-only %f
+
+[Desktop Action InstallOnLinuxSetup]
+Name=Quick User Setup (No Password, Start Menu & Desktop)
+Icon=applications-other
+Exec=install-on-linux-gui --mode setup %f
