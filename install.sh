@@ -28,7 +28,7 @@ Exec=${BIN_DIR}/install-on-linux-gui %f
 Icon=system-software-install
 Terminal=false
 Categories=System;Utility;
-MimeType=application/x-compressed-tar;application/x-xz-compressed-tar;application/x-bzip-compressed-tar;
+MimeType=application/x-compressed-tar;application/x-xz-compressed-tar;application/x-bzip-compressed-tar;application/x-bzip2-compressed-tar;application/x-zstd-compressed-tar;
 EOF
 
 if command -v update-desktop-database >/dev/null 2>&1; then

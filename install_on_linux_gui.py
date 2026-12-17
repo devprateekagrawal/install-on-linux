@@ -343,6 +343,17 @@ def run_gui(archive_path: Optional[Path], preset_mode: Optional[str] = None) -> 
             extracted = Path(tmp) / "extracted"
             strip_dir = install_on_linux.safe_extract_archive(archive_path, extracted)
             analysis = install_on_linux.inspect_extracted_dir(archive_path, extracted, strip_dir)
+            if analysis.is_source:
+                go_on = _kdialog(
+                    "--warningcontinuecancel",
+                    (
+                        f"'{archive_path.name}' looks like source code, not a ready-to-run app.\n"
+                        "It has to be compiled first, so installing it probably won't work.\n\n"
+                        "Look for a Linux download on the app's website instead."
+                    ),
+                )
+                if go_on.returncode != 0:
+                    return 0
             exec_rels = [str(p.relative_to(extracted)) for p in analysis.executables]
             default_name = analysis.app_name
             version = analysis.version
@@ -472,7 +483,8 @@ def run_gui(archive_path: Optional[Path], preset_mode: Optional[str] = None) -> 
             )
             _kdialog(
                 "--msgbox",
-                f"Created .deb package successfully!\n\nPackage: {res['deb_path']}\nExecutable: {res['exec_rel']}\nIcon: {res['icon']}",
+                f"Created .deb package successfully!\n\nPackage: {res['deb_path']}\nExecutable: {res['exec_rel']}\nIcon: {res['icon']}"
+                + (f"\n\nNote: {res['note']}" if res["note"] else ""),
             )
         elif mode_choice == "deb-install":
             res = install_on_linux.run_install_or_convert(
@@ -496,6 +508,7 @@ def run_gui(archive_path: Optional[Path], preset_mode: Optional[str] = None) -> 
                     f".deb file: {res['deb_path']}\n"
                     f"Start Menu: Added to Applications menu\n"
                     f"Desktop icon: {res['desktop_shortcut'] or '(skipped)'}"
+                    + (f"\n\nNote: {res['note']}" if res["note"] else "")
                 ),
             )
         else:

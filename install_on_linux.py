@@ -8,7 +8,10 @@ from __future__ import annotations
 import argparse
 import configparser
 import dataclasses
+import gzip
+import hashlib
 import json
+import lzma
 import os
 import platform
 import re
@@ -20,6 +23,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import unicodedata
+import zlib
 from pathlib import Path
 from typing import Optional
 from xml.sax.saxutils import escape as xml_escape
@@ -56,6 +61,33 @@ IGNORED_EXEC_NAMES = {
     "prelink",
     "qtwebengineprocess",
 }
+
+# Files that mark a source-code archive of a program that still has to be compiled.
+SOURCE_MARKERS = (
+    "configure",
+    "configure.ac",
+    "Makefile.am",
+    "CMakeLists.txt",
+    "meson.build",
+    "Cargo.toml",
+    "go.mod",
+)
+
+# ELF e_machine value -> Debian architecture
+ELF_MACHINES = {
+    0x03: "i386",
+    0x15: "ppc64el",
+    0x16: "s390x",
+    0x28: "armhf",
+    0x3E: "amd64",
+    0xB7: "arm64",
+    0xF3: "riscv64",
+}
+
+# Architectures that a PC can usually run besides its own
+COMPATIBLE_ARCHES = {"amd64": {"i386"}, "arm64": {"armhf"}, "armel": {"armhf"}}
+
+SLUG_RE = re.compile(r"[a-z0-9][a-z0-9+.-]+")
 
 HICOLOR_STANDARD_SIZES = (16, 22, 24, 32, 48, 64, 96, 128, 192, 256, 512)
 
@@ -169,6 +201,7 @@ class DesktopMetadata:
     startup_wm_class: str = ""
     exec_hint: str = ""
     icon_hint: str = ""
+    hidden: bool = False
 
 
 @dataclasses.dataclass
@@ -186,6 +219,8 @@ class ArchiveAnalysis:
     recommended_icon: Optional[tuple[Path, Optional[tuple[int, int]]]]
     desktop_meta: DesktopMetadata
     total_bytes: int
+    is_source: bool = False
+    category_chosen: bool = False
 
 
 def parse_os_release(path: Path = Path("/etc/os-release")) -> dict[str, str]:
@@ -334,9 +369,17 @@ def strip_archive_suffix(filename: str) -> str:
 
 def sanitize_slug(name: str) -> str:
     """Normalize a string into a valid Debian package / file slug."""
-    slug = name.lower()
+    # "Café" -> "cafe"; letters with no Latin form (e.g. Chinese) are dropped below
+    decomposed = unicodedata.normalize("NFKD", name)
+    latin = "".join(c for c in decomposed if not unicodedata.combining(c))
+    dropped_letters = any(ord(c) > 127 and c.isalnum() for c in latin)
+    slug = latin.lower()
     slug = re.sub(r"[^a-z0-9+.-]+", "-", slug)
     slug = re.sub(r"-{2,}", "-", slug).strip("-.")
+    if dropped_letters:
+        # Keep different names apart, so one app never replaces another
+        digest = hashlib.sha1(name.strip().encode("utf-8", "surrogatepass")).hexdigest()[:8]
+        slug = f"{slug.rstrip('-.') or 'app'}-{digest}"
     if not slug or not slug[0].isalnum():
         slug = f"app-{slug}" if slug else "custom-app"
     if len(slug) < 2:
@@ -387,17 +430,26 @@ def infer_name_and_version(archive_path: Path) -> tuple[str, str, str]:
     return slug, app_name or slug, version
 
 
+def _archive_parts(raw_name: str) -> tuple[str, ...]:
+    """Split an archive member name into clean path parts, refusing unsafe ones."""
+    if raw_name.startswith("/"):
+        raise RuntimeError(f"Refusing unsafe archive member path: {raw_name}")
+    parts = tuple(p for p in raw_name.split("/") if p not in ("", "."))
+    if ".." in parts:
+        raise RuntimeError(f"Refusing unsafe archive member path: {raw_name}")
+    return parts
+
+
 def detect_single_top_dir(names: list[str]) -> Optional[str]:
     """Return the single top-level directory name if all archive entries share it."""
     top_parts: set[str] = set()
     has_nested = False
     for raw_name in names:
-        clean = raw_name.lstrip("./")
-        if not clean:
+        parts = [p for p in raw_name.split("/") if p not in ("", ".")]
+        if not parts:
             continue
-        parts = clean.split("/", 1)
         top_parts.add(parts[0])
-        if len(parts) > 1 and parts[1]:
+        if len(parts) > 1:
             has_nested = True
         if len(top_parts) > 1:
             return None
@@ -406,110 +458,118 @@ def detect_single_top_dir(names: list[str]) -> Optional[str]:
     return None
 
 
-def _is_within_directory(base: Path, target: Path) -> bool:
-    """Return True if target resolves inside base (without resolving final symlink target)."""
-    try:
-        base_resolved = base.resolve()
-        target_abs = Path(os.path.abspath(target))
-        target_abs.relative_to(base_resolved)
-        return True
-    except ValueError:
-        return False
-
-
 def safe_extract_archive(archive_path: Path, dest_dir: Path) -> Optional[str]:
     """Safely extract a tarball into dest_dir, stripping a single root folder if present.
 
     Returns the stripped top-level folder name, or None.
     """
     dest_dir.mkdir(parents=True, exist_ok=True)
-    lower = archive_path.name.lower()
+    damaged = f"'{archive_path.name}' is damaged or is not a supported archive."
 
-    if lower.endswith(".tar.zst"):
-        if not shutil.which("tar"):
-            raise RuntimeError("Extracting .tar.zst requires the 'tar' command.")
-        # Inspect members first
-        list_res = subprocess.run(
-            ["tar", "--zstd", "-tf", str(archive_path)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if list_res.returncode != 0:
-            raise RuntimeError(f"Failed to list .tar.zst archive: {list_res.stderr.strip()}")
-        member_names = [line.strip() for line in list_res.stdout.splitlines() if line.strip()]
-        for m in member_names:
-            if m.startswith("/") or ".." in Path(m).parts:
-                raise RuntimeError(f"Refusing unsafe archive member path: {m}")
-        strip_dir = detect_single_top_dir(member_names)
-        cmd = ["tar", "--zstd", "-xf", str(archive_path), "-C", str(dest_dir)]
-        if strip_dir:
-            cmd.extend(["--strip-components=1"])
-        ext_res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if ext_res.returncode != 0:
-            raise RuntimeError(f"Failed to extract .tar.zst archive: {ext_res.stderr.strip()}")
-        return strip_dir
+    with tempfile.TemporaryDirectory(prefix="install-on-linux-unzstd-") as tmp:
+        tar_path = archive_path
+        if archive_path.name.lower().endswith(".tar.zst"):
+            if not shutil.which("zstd"):
+                raise RuntimeError("Extracting .tar.zst requires the 'zstd' command (sudo apt install zstd).")
+            tar_path = Path(tmp) / "archive.tar"
+            res = subprocess.run(
+                ["zstd", "-d", "-q", "-f", "-o", str(tar_path), "--", str(archive_path.resolve())],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(f"{damaged} ({res.stderr.strip()})")
+        try:
+            return _extract_tar(tar_path, dest_dir)
+        except (tarfile.TarError, EOFError, zlib.error, lzma.LZMAError, gzip.BadGzipFile) as exc:
+            raise RuntimeError(damaged) from exc
+        except OSError as exc:
+            if exc.errno is None:  # bz2 reports bad data as a plain OSError
+                raise RuntimeError(damaged) from exc
+            raise
 
-    with tarfile.open(archive_path, mode="r:*") as tf:
+
+def _extract_tar(tar_path: Path, dest_dir: Path) -> Optional[str]:
+    """Extract a tar file. Links are only created at the end, so nothing is written through one."""
+    links: dict[tuple[str, ...], str] = {}
+    dir_modes: dict[Path, int] = {}
+
+    with tarfile.open(tar_path, mode="r:*") as tf:
         members = tf.getmembers()
-        names = [m.name for m in members]
-        strip_dir = detect_single_top_dir(names)
+        strip_dir = detect_single_top_dir([m.name for m in members])
+
+        def relative_parts(name: str) -> tuple[str, ...]:
+            parts = _archive_parts(name)
+            return parts[1:] if strip_dir and parts[:1] == (strip_dir,) else parts
 
         for member in members:
-            raw_rel = member.name.lstrip("./")
-            if not raw_rel:
+            parts = relative_parts(member.name)
+            if not parts:
                 continue
-            if member.name.startswith("/") or ".." in Path(member.name).parts:
-                raise RuntimeError(f"Refusing unsafe archive member path: {member.name}")
+            if any(parts[:i] in links for i in range(1, len(parts))):
+                raise RuntimeError(f"Refusing archive path that goes through a link: {member.name}")
+            target_path = dest_dir.joinpath(*parts)
 
-            rel_path = Path(raw_rel)
-            if strip_dir and rel_path.parts and rel_path.parts[0] == strip_dir:
-                if len(rel_path.parts) == 1:
+            if member.isdir():
+                if parts in links:
+                    raise RuntimeError(f"Refusing archive folder that replaces a link: {member.name}")
+                target_path.mkdir(parents=True, exist_ok=True)
+                dir_modes[target_path] = member.mode
+                continue
+            if not (member.issym() or member.islnk() or member.isreg()):
+                continue
+
+            source_parts: tuple[str, ...] = ()
+            if member.islnk():
+                source_parts = relative_parts(member.linkname)
+                if source_parts == parts:
                     continue
-                rel_path = Path(*rel_path.parts[1:])
 
-            target_path = dest_dir / rel_path
-            if not _is_within_directory(dest_dir, target_path):
-                raise RuntimeError(f"Archive path escapes destination: {member.name}")
+            # A later entry with the same name replaces the earlier one
+            links.pop(parts, None)
+            if target_path.is_dir():
+                raise RuntimeError(f"Refusing archive entry that replaces a folder: {member.name}")
+            target_path.unlink(missing_ok=True)
+            target_path.parent.mkdir(parents=True, exist_ok=True)
 
             if member.issym():
-                link_target = Path(member.linkname)
-                if link_target.is_absolute():
+                if member.linkname.startswith("/"):
                     raise RuntimeError(f"Refusing absolute symlink in archive: {member.name} -> {member.linkname}")
-                resolved_link = Path(os.path.abspath(target_path.parent / link_target))
-                if not _is_within_directory(dest_dir, resolved_link):
-                    raise RuntimeError(f"Refusing escaping symlink in archive: {member.name} -> {member.linkname}")
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                if target_path.exists() or target_path.is_symlink():
-                    target_path.unlink()
-                os.symlink(member.linkname, target_path)
+                links[parts] = member.linkname
             elif member.islnk():
-                link_rel = Path(member.linkname.lstrip("./"))
-                if strip_dir and link_rel.parts and link_rel.parts[0] == strip_dir:
-                    link_rel = Path(*link_rel.parts[1:])
-                hard_target = dest_dir / link_rel
-                if not _is_within_directory(dest_dir, hard_target):
-                    raise RuntimeError(f"Refusing escaping hardlink in archive: {member.name}")
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                if hard_target.exists():
-                    if target_path.exists() or target_path.is_symlink():
-                        target_path.unlink()
-                    os.link(hard_target, target_path)
-            elif member.isdir():
-                target_path.mkdir(parents=True, exist_ok=True)
-                try:
-                    os.chmod(target_path, (member.mode & 0o777) or 0o755)
-                except OSError:
-                    pass
-            elif member.isreg():
-                target_path.parent.mkdir(parents=True, exist_ok=True)
+                if source_parts in links:
+                    source_dir = "/".join(source_parts[:-1])
+                    links[parts] = os.path.relpath(
+                        os.path.join(source_dir, links[source_parts]), "/".join(parts[:-1]) or "."
+                    )
+                    continue
+                source_path = dest_dir.joinpath(*source_parts)
+                if any(source_parts[:i] in links for i in range(1, len(source_parts))) or not source_path.is_file():
+                    raise RuntimeError(f"Archive has a hard link to a missing file: {member.name}")
+                os.link(source_path, target_path)
+            else:
                 src = tf.extractfile(member)
-                if src is not None:
-                    with src, open(target_path, "wb") as out_f:
-                        shutil.copyfileobj(src, out_f)
-                    os.chmod(target_path, member.mode & 0o777)
+                assert src is not None
+                with src, open(target_path, "wb") as out_f:
+                    shutil.copyfileobj(src, out_f)
+                os.chmod(target_path, (member.mode & 0o777) | 0o400)
 
-        return strip_dir
+    for parts, linkname in links.items():
+        link_path = dest_dir.joinpath(*parts)
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(linkname, link_path)
+    dest_real = os.path.realpath(dest_dir)
+    for parts, linkname in links.items():
+        resolved = os.path.realpath(dest_dir.joinpath(*parts))
+        if os.path.commonpath([dest_real, resolved]) != dest_real:
+            raise RuntimeError(f"Refusing escaping symlink in archive: {'/'.join(parts)} -> {linkname}")
+
+    for dir_path, mode in dir_modes.items():
+        # Always keep folders usable by their owner, or the app could not be copied or removed
+        os.chmod(dir_path, (mode & 0o777) | 0o700)
+
+    return strip_dir
 
 
 def parse_existing_desktop_file(path: Path) -> Optional[DesktopMetadata]:
@@ -535,6 +595,107 @@ def parse_existing_desktop_file(path: Path) -> Optional[DesktopMetadata]:
         startup_wm_class=sec.get("StartupWMClass", "").strip(),
         exec_hint=sec.get("Exec", "").strip(),
         icon_hint=sec.get("Icon", "").strip(),
+        hidden=(
+            sec.get("NoDisplay", "false").strip().lower() == "true"
+            or sec.get("Hidden", "false").strip().lower() == "true"
+            or sec.get("Type", "Application").strip() != "Application"
+        ),
+    )
+
+
+def _split_exec_hint(exec_hint: str) -> tuple[list[str], list[str]]:
+    """Split a .desktop Exec= value into (environment assignments, command tokens)."""
+    raw = exec_hint.replace("\\\\", "\\")
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = raw.split()
+    env_vars: list[str] = []
+    if tokens and Path(tokens[0]).name == "env":
+        tokens = tokens[1:]
+        while tokens and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
+            env_vars.append(tokens.pop(0))
+    return env_vars, tokens
+
+
+def _quote_desktop_arg(arg: str) -> str:
+    """Quote one argument for a .desktop Exec= line."""
+    if re.fullmatch(r"[A-Za-z0-9_@%+=:,./-]+", arg):
+        return arg
+    quoted = re.sub(r'(["`$\\])', r"\\\1", arg)
+    return '"' + quoted.replace("\\", "\\\\") + '"'
+
+
+def build_exec_command(command: str, meta: DesktopMetadata, exec_path: Path) -> str:
+    """Build the Exec= line, keeping the launch options from the app's own .desktop file."""
+    fallback = f"{_quote_desktop_arg(command)} %U"
+    if not meta.exec_hint or meta.hidden:
+        return fallback
+    env_vars, tokens = _split_exec_hint(meta.exec_hint)
+    if not tokens or Path(tokens[0]).name.lower() != exec_path.name.lower():
+        return fallback  # the options belong to a different program
+    args = [a for a in tokens[1:] if not re.fullmatch(r"%[a-zA-Z]", a)]
+    if any(a.startswith("/") or "=/" in a for a in [*args, *env_vars]):
+        return fallback  # they point to a folder this app is not installed in
+    file_code = next((a for a in tokens[1:] if a in ("%f", "%F", "%u", "%U")), "%U")
+    words = [*(["env", *env_vars] if env_vars else []), command, *args]
+    return " ".join([*(_quote_desktop_arg(w) for w in words), file_code])
+
+
+def read_elf_arch(path: Path) -> Optional[str]:
+    """Return the Debian architecture an ELF file is built for, or None."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(20)
+    except OSError:
+        return None
+    if len(head) < 20 or head[:4] != b"\x7fELF" or head[5] not in (1, 2):
+        return None
+    machine = struct.unpack("<H" if head[5] == 1 else ">H", head[18:20])[0]
+    return ELF_MACHINES.get(machine)
+
+
+def detect_app_arch(extracted_dir: Path, exec_path: Path, host_arch: str) -> str:
+    """Return the architecture the app was built for (the PC's own if it can't be told)."""
+    direct = read_elf_arch(exec_path)
+    if direct:
+        return direct
+    # The main program is a script: look at the programs it ships with
+    found: list[str] = []
+    for path in extracted_dir.rglob("*"):
+        if path.is_symlink() or not path.is_file() or ".so" in path.name.lower():
+            continue
+        if path.stat().st_mode & 0o111:
+            arch = read_elf_arch(path)
+            if arch:
+                found.append(arch)
+    if not found or host_arch in found:
+        return host_arch
+    return max(sorted(set(found)), key=found.count)
+
+
+def can_run_arch(app_arch: str, host_arch: str) -> bool:
+    return app_arch == host_arch or app_arch in COMPATIBLE_ARCHES.get(host_arch, set())
+
+
+def choose_package_arch(app_arch: str, host_arch: str) -> str:
+    """Return the Architecture: value for a .deb."""
+    if app_arch == host_arch or not can_run_arch(app_arch, host_arch):
+        return app_arch
+    # e.g. a 32-bit app on a 64-bit PC: apt only accepts an i386 package if i386 is enabled
+    foreign: list[str] = []
+    if shutil.which("dpkg"):
+        res = subprocess.run(["dpkg", "--print-foreign-architectures"], capture_output=True, text=True, check=False)
+        foreign = res.stdout.split()
+    return app_arch if app_arch in foreign else host_arch
+
+
+def looks_like_source(root: Path) -> bool:
+    """Return True for source code that must be compiled first (build files, but no program)."""
+    if not any((root / marker).is_file() for marker in SOURCE_MARKERS):
+        return False
+    return not any(
+        p.is_file() and not p.is_symlink() and _is_elf_or_shebang(p)[0] for p in root.rglob("*")
     )
 
 
@@ -565,11 +726,9 @@ def find_executables(root: Path, slug: str, desktop_meta: Optional[DesktopMetada
     """Find and rank likely main executable files inside an extracted directory."""
     exec_hint_name = ""
     if desktop_meta and desktop_meta.exec_hint:
-        try:
-            first_tok = shlex.split(desktop_meta.exec_hint)[0]
-            exec_hint_name = Path(first_tok).name.lower()
-        except ValueError:
-            exec_hint_name = desktop_meta.exec_hint.split()[0].lower()
+        _env_vars, hint_tokens = _split_exec_hint(desktop_meta.exec_hint)
+        if hint_tokens:
+            exec_hint_name = Path(hint_tokens[0]).name.lower()
 
     candidates: list[tuple[int, int, str, Path]] = []
     for path in root.rglob("*"):
@@ -739,12 +898,13 @@ def inspect_extracted_dir(
     bundled_desktop: Optional[DesktopMetadata] = None
     for df in sorted(extracted_dir.rglob("*.desktop")):
         parsed = parse_existing_desktop_file(df)
-        if parsed:
+        if parsed and (bundled_desktop is None or not parsed.hidden):
             bundled_desktop = parsed
-            if not name_override:
-                app_name = parsed.name
-                slug = sanitize_slug(parsed.name)
-            break
+            if not parsed.hidden:
+                break  # a visible menu entry beats a hidden one such as a URL handler
+    if bundled_desktop and not name_override:
+        app_name = bundled_desktop.name
+        slug = sanitize_slug(bundled_desktop.name)
 
     executables = find_executables(extracted_dir, slug, bundled_desktop)
     icons = find_icons(extracted_dir, slug, bundled_desktop)
@@ -778,6 +938,8 @@ def inspect_extracted_dir(
         recommended_icon=icons[0] if icons else None,
         desktop_meta=meta,
         total_bytes=total_bytes,
+        is_source=looks_like_source(extracted_dir),
+        category_chosen=bool(category_override),
     )
 
 
@@ -929,6 +1091,33 @@ def validate_desktop_file(path: Path, env: DistroInfo) -> tuple[bool, str]:
     return False, (res.stdout + "\n" + res.stderr).strip()
 
 
+def make_valid_desktop_entry(
+    analysis: ArchiveAnalysis,
+    exec_command: str,
+    icon_value: str,
+    slug: str,
+    env: DistroInfo,
+) -> str:
+    """Render the menu entry and check it before it is installed."""
+    meta = analysis.desktop_meta
+    with tempfile.TemporaryDirectory(prefix="install-on-linux-desktop-") as tmp:
+        probe = Path(tmp) / f"{slug}.desktop"
+
+        def check(candidate: DesktopMetadata) -> tuple[str, bool, str]:
+            content = render_desktop_entry(candidate, exec_command, icon_value, slug)
+            probe.write_text(content, encoding="utf-8")
+            valid, msg = validate_desktop_file(probe, env)
+            return content, valid, msg
+
+        content, valid, msg = check(meta)
+        if not valid and not analysis.category_chosen:
+            # The app's own menu entry may use a category the standard doesn't know
+            content, valid, _ = check(dataclasses.replace(meta, categories=suggest_category(meta.name)))
+        if not valid:
+            raise RuntimeError(f"Generated .desktop file failed validation: {msg}")
+        return content
+
+
 def refresh_desktop_caches(
     applications_dir: Path,
     icons_dir: Optional[Path],
@@ -969,16 +1158,39 @@ def refresh_desktop_caches(
         )
 
 
+def _launches(desktop_file: Path, command: str) -> bool:
+    """Return True if a .desktop file starts the given command (so it was made by this tool)."""
+    if desktop_file.is_symlink() or not desktop_file.is_file():
+        return False
+    try:
+        text = desktop_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return re.search(rf"^Exec=(?:.*[\s\"'])?{re.escape(command)}(?:[\s\"']|$)", text, re.MULTILINE) is not None
+
+
+def desktop_shortcut_path(desktop_dir: Path, app_name: str, command: str) -> Path:
+    """Choose the shortcut's filename, never one that belongs to something else."""
+    safe_filename = re.sub(r'[\\/:*?"<>|]+', "-", app_name).strip() or "Application"
+    number = 1
+    while True:
+        suffix = "" if number == 1 else f" ({number})"
+        path = desktop_dir / f"{safe_filename}{suffix}.desktop"
+        if not os.path.lexists(path) or _launches(path, command):
+            return path
+        number += 1
+
+
 def create_desktop_shortcut(
     desktop_dir: Path,
     app_name: str,
     desktop_content: str,
     env: DistroInfo,
+    command: str,
 ) -> Path:
     """Write a Windows-style shortcut onto ~/Desktop and mark it executable/trusted."""
     desktop_dir.mkdir(parents=True, exist_ok=True)
-    safe_filename = re.sub(r'[\\/:*?"<>|]+', "-", app_name).strip() or "Application"
-    shortcut_path = desktop_dir / f"{safe_filename}.desktop"
+    shortcut_path = desktop_shortcut_path(desktop_dir, app_name, command)
     shortcut_path.write_text(desktop_content, encoding="utf-8")
     os.chmod(shortcut_path, 0o755)
     if env.has_gio and os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
@@ -1017,6 +1229,39 @@ def _copy_tree_preserve(src_dir: Path, dst_dir: Path) -> None:
                 shutil.copy2(src_f, dst_f)
 
 
+def is_managed_deb(package: str) -> bool:
+    """Return True if an installed package was made by this tool."""
+    if not SLUG_RE.fullmatch(package) or not shutil.which("dpkg-query"):
+        return False
+    res = subprocess.run(
+        ["dpkg-query", "-W", "-f=${db:Status-Status}\t${X-InstallOnLinux}\n", package],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.returncode == 0 and "installed\ttrue" in res.stdout.splitlines()
+
+
+def _deb_name_taken(slug: str) -> bool:
+    """Return True if a package name belongs to Ubuntu/Debian or to other software on this PC."""
+    for cmd in (["dpkg-query", "-W", "-f=${db:Status-Status}", slug], ["apt-cache", "show", slug]):
+        if shutil.which(cmd[0]):
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if res.returncode == 0 and res.stdout.strip() not in ("", "not-installed"):
+                return True
+    return os.path.lexists(f"/opt/{slug}") or os.path.lexists(f"/usr/local/bin/{slug}")
+
+
+def choose_deb_name(slug: str) -> str:
+    """Return a package name that never replaces a package this tool did not make."""
+    candidate = slug
+    number = 1
+    while not is_managed_deb(candidate) and _deb_name_taken(candidate):
+        candidate = f"{slug}-local" if number == 1 else f"{slug}-local{number}"
+        number += 1
+    return candidate
+
+
 def build_deb_package(
     extracted_dir: Path,
     analysis: ArchiveAnalysis,
@@ -1024,6 +1269,7 @@ def build_deb_package(
     icon_choice: Optional[tuple[Path, Optional[tuple[int, int]]]],
     output_deb: Path,
     env: DistroInfo,
+    pkg_arch: Optional[str] = None,
 ) -> Path:
     """Build a .deb package from an extracted application directory."""
     if not env.has_dpkg_deb:
@@ -1031,9 +1277,11 @@ def build_deb_package(
 
     slug = analysis.slug
     exec_rel = exec_path.relative_to(extracted_dir)
+    if pkg_arch is None:
+        pkg_arch = choose_package_arch(detect_app_arch(extracted_dir, exec_path, env.arch), env.arch)
 
     with tempfile.TemporaryDirectory(prefix="install-on-linux-deb-") as tmp:
-        stage = Path(tmp) / f"{slug}_{analysis.version}_{env.arch}"
+        stage = Path(tmp) / f"{slug}_{analysis.version}_{pkg_arch}"
         debian_dir = stage / "DEBIAN"
         opt_app_dir = stage / "opt" / slug
         bin_dir = stage / "usr" / "local" / "bin"
@@ -1045,7 +1293,11 @@ def build_deb_package(
 
         _copy_tree_preserve(extracted_dir, opt_app_dir)
         installed_exec = opt_app_dir / exec_rel
-        os.chmod(installed_exec, installed_exec.stat().st_mode | 0o755)
+        # Files will belong to root, so everyone else needs to be able to read and start them
+        for path in opt_app_dir.rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                os.chmod(path, 0o755 if path.stat().st_mode & 0o111 else 0o644)
+        os.chmod(installed_exec, 0o755)
 
         wrapper_path = bin_dir / slug
         wrapper_path.write_text(render_wrapper_script(f"/opt/{slug}/{exec_rel.as_posix()}"), encoding="utf-8")
@@ -1074,19 +1326,16 @@ def build_deb_package(
                 os.chmod(icon_dest, 0o644)
             icon_name_for_desktop = slug
 
-        desktop_content = render_desktop_entry(
-            meta=analysis.desktop_meta,
-            exec_command=f"/usr/local/bin/{slug} %U",
+        desktop_content = make_valid_desktop_entry(
+            analysis=analysis,
+            exec_command=build_exec_command(f"/usr/local/bin/{slug}", analysis.desktop_meta, exec_path),
             icon_value=icon_name_for_desktop,
             slug=slug,
+            env=env,
         )
         desktop_file = apps_dir / f"{slug}.desktop"
         desktop_file.write_text(desktop_content, encoding="utf-8")
         os.chmod(desktop_file, 0o644)
-
-        valid, msg = validate_desktop_file(desktop_file, env)
-        if not valid:
-            raise RuntimeError(f"Generated .desktop file failed validation: {msg}")
 
         installed_kb = max(1, (analysis.total_bytes + 1023) // 1024)
         summary = analysis.desktop_meta.comment.replace("\n", " ").strip() or f"{analysis.app_name} packaged by install-on-linux"
@@ -1095,7 +1344,7 @@ def build_deb_package(
             f"Version: {analysis.version}\n"
             f"Section: utils\n"
             f"Priority: optional\n"
-            f"Architecture: {env.arch}\n"
+            f"Architecture: {pkg_arch}\n"
             f"Maintainer: install-on-linux <install-on-linux@localhost>\n"
             f"Installed-Size: {installed_kb}\n"
             f"X-InstallOnLinux: true\n"
@@ -1164,7 +1413,7 @@ def install_deb_package(
         raise RuntimeError("Root privileges (sudo or pkexec) are required to install a .deb package.")
 
     if env.has_apt:
-        cmd = [*prefix, "apt-get", "install", "-y", str(abs_deb)]
+        cmd = [*prefix, "apt-get", "install", "-y", "--allow-downgrades", str(abs_deb)]
     else:
         cmd = [*prefix, "dpkg", "-i", str(abs_deb)]
 
@@ -1185,8 +1434,100 @@ def install_deb_package(
                 icon_value=analysis.slug,
                 slug=analysis.slug,
             )
-        return create_desktop_shortcut(env.desktop_dir, analysis.app_name, content, env)
+        return create_desktop_shortcut(
+            env.desktop_dir, analysis.app_name, content, env, command=f"/usr/local/bin/{analysis.slug}"
+        )
     return None
+
+
+def _remove_path(path: Path) -> None:
+    """Delete a file, link or folder. A link's target is never touched."""
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+class _FileTransaction:
+    """Moves replaced files aside, so a failed install can put everything back."""
+
+    def __init__(self, work_dir: Path) -> None:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        self._backup_dir = Path(tempfile.mkdtemp(prefix=".backup-", dir=work_dir))
+        self._entries: dict[Path, Optional[Path]] = {}
+
+    def clear(self, path: Path) -> None:
+        """Make way for a new file at path."""
+        if path in self._entries:
+            return
+        backup: Optional[Path] = None
+        if os.path.lexists(path):
+            backup = self._backup_dir / str(len(self._entries))
+            shutil.move(str(path), str(backup))
+        self._entries[path] = backup
+
+    def rollback(self) -> None:
+        for path, backup in reversed(list(self._entries.items())):
+            _remove_path(path)
+            if backup is not None:
+                shutil.move(str(backup), str(path))
+        shutil.rmtree(self._backup_dir, ignore_errors=True)
+
+    def commit(self) -> None:
+        shutil.rmtree(self._backup_dir, ignore_errors=True)
+
+
+def _user_icon_files(home: Path, slug: str) -> list[Path]:
+    """List the icons installed for an app in ~/.local/share."""
+    share = home / ".local" / "share"
+    found = [*(share / "icons" / "hicolor").glob(f"*/apps/{slug}.*"), *(share / "pixmaps").glob(f"{slug}.*")]
+    return sorted(p for p in found if p.stem == slug)
+
+
+def _is_own_wrapper(wrapper: Path, opt_dir: Path) -> bool:
+    """Return True if a launcher in ~/.local/bin was written by this tool for opt_dir."""
+    if wrapper.is_symlink() or not wrapper.is_file():
+        return False
+    try:
+        text = wrapper.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return text.startswith("#!/bin/sh\nexec ") and f"{opt_dir}/" in text
+
+
+def _read_manifest(path: Path) -> Optional[dict]:
+    """Read an install record: None if there is none, {} if it is unreadable."""
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _check_setup_conflicts(home: Path, slug: str, manifest: Optional[dict]) -> None:
+    """Refuse to replace files that this tool did not install."""
+    opt_dir = home / ".local" / "opt" / slug
+    wrapper = home / ".local" / "bin" / slug
+    start_menu = home / ".local" / "share" / "applications" / f"{slug}.desktop"
+    own_wrapper = _is_own_wrapper(wrapper, opt_dir)
+
+    conflicts: list[Path] = []
+    if os.path.lexists(wrapper) and not own_wrapper:
+        conflicts.append(wrapper)
+    if manifest is None and not own_wrapper:
+        if os.path.lexists(opt_dir):
+            conflicts.append(opt_dir)
+        if os.path.lexists(start_menu) and not _launches(start_menu, str(wrapper)):
+            conflicts.append(start_menu)
+        conflicts.extend(_user_icon_files(home, slug))
+    if conflicts:
+        listing = "\n".join(f"  {p}" for p in conflicts)
+        raise RuntimeError(
+            f"These already exist and were not installed by Install on Linux:\n{listing}\n"
+            "Nothing was changed. Install the app under another name (--name \"Other Name\")."
+        )
 
 
 def install_direct_setup(
@@ -1211,79 +1552,91 @@ def install_direct_setup(
     pixmaps_dir = base_home / ".local" / "share" / "pixmaps"
     manifest_dir = base_home / ".local" / "share" / "install-on-linux" / "manifests"
 
-    if opt_dir.exists():
-        shutil.rmtree(opt_dir)
-    _copy_tree_preserve(extracted_dir, opt_dir)
-
-    installed_exec = opt_dir / exec_rel
-    os.chmod(installed_exec, installed_exec.stat().st_mode | 0o755)
-
-    bin_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = manifest_dir / f"{slug}.json"
     wrapper_path = bin_dir / slug
-    wrapper_path.write_text(render_wrapper_script(str(installed_exec)), encoding="utf-8")
-    os.chmod(wrapper_path, 0o755)
+    installed_exec = opt_dir / exec_rel
+    old_manifest = _read_manifest(manifest_path)
+    _check_setup_conflicts(base_home, slug, old_manifest)
 
     icon_dest_path: Optional[Path] = None
-    icon_value = "application-x-executable"
-    for old_ic in icons_base.glob(f"*/apps/{slug}.*"):
-        old_ic.unlink(missing_ok=True)
-    for old_px in pixmaps_dir.glob(f"{slug}.*"):
-        old_px.unlink(missing_ok=True)
-    if icon_choice:
-        icon_src, dims = icon_choice
-        ext = icon_src.suffix.lower()
-        if ext == ".svg":
-            icon_dest_path = icons_base / icon_hicolor_subpath(icon_src, dims, slug)
-            icon_dest_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(icon_src, icon_dest_path)
-            os.chmod(icon_dest_path, 0o644)
-            icon_value = str(icon_dest_path)
-        elif ext == ".png":
-            icon_dest_path = install_png_into_hicolor(icon_src, dims, icons_base, slug)
-            icon_value = str(icon_dest_path)
-        else:
-            icon_dest_path = pixmaps_dir / f"{slug}{ext}"
-            icon_dest_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(icon_src, icon_dest_path)
-            os.chmod(icon_dest_path, 0o644)
-            icon_value = str(icon_dest_path)
-
-    desktop_content = render_desktop_entry(
-        meta=analysis.desktop_meta,
-        exec_command=f"{shlex.quote(str(wrapper_path))} %U",
-        icon_value=icon_value,
-        slug=slug,
-    )
-
     start_menu_path: Optional[Path] = None
-    if create_start_menu:
-        apps_dir.mkdir(parents=True, exist_ok=True)
-        start_menu_path = apps_dir / f"{slug}.desktop"
-        start_menu_path.write_text(desktop_content, encoding="utf-8")
-        os.chmod(start_menu_path, 0o644)
-        valid, msg = validate_desktop_file(start_menu_path, env)
-        if not valid:
-            raise RuntimeError(f"Generated .desktop file failed validation: {msg}")
+    desktop_shortcut_file: Optional[Path] = None
 
-    desktop_shortcut_path: Optional[Path] = None
-    if create_desktop:
-        desktop_dir = detect_desktop_dir(home=home)
-        desktop_shortcut_path = create_desktop_shortcut(desktop_dir, analysis.app_name, desktop_content, env)
+    txn = _FileTransaction(manifest_dir.parent)
+    try:
+        # Move the previous version aside
+        old_shortcut = (old_manifest or {}).get("desktop_shortcut")
+        if old_shortcut and _launches(Path(old_shortcut), str(wrapper_path)):
+            txn.clear(Path(old_shortcut))
+        for old_path in (opt_dir, wrapper_path, manifest_path, apps_dir / f"{slug}.desktop"):
+            txn.clear(old_path)
+        for old_icon in _user_icon_files(base_home, slug):
+            txn.clear(old_icon)
 
-    manifest_dir.mkdir(parents=True, exist_ok=True)
-    manifest_path = manifest_dir / f"{slug}.json"
-    manifest = {
-        "slug": slug,
-        "app_name": analysis.app_name,
-        "version": analysis.version,
-        "archive": str(analysis.archive_path),
-        "opt_dir": str(opt_dir),
-        "wrapper": str(wrapper_path),
-        "icon": str(icon_dest_path) if icon_dest_path else None,
-        "start_menu": str(start_menu_path) if start_menu_path else None,
-        "desktop_shortcut": str(desktop_shortcut_path) if desktop_shortcut_path else None,
-    }
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        _copy_tree_preserve(extracted_dir, opt_dir)
+        os.chmod(installed_exec, installed_exec.stat().st_mode | 0o755)
+
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        wrapper_path.write_text(render_wrapper_script(str(installed_exec)), encoding="utf-8")
+        os.chmod(wrapper_path, 0o755)
+
+        icon_value = "application-x-executable"
+        if icon_choice:
+            icon_src, dims = icon_choice
+            ext = icon_src.suffix.lower()
+            if ext == ".png":
+                for size in HICOLOR_STANDARD_SIZES:
+                    txn.clear(icons_base / f"{size}x{size}" / "apps" / f"{slug}.png")
+                icon_dest_path = install_png_into_hicolor(icon_src, dims, icons_base, slug)
+            else:
+                if ext == ".svg":
+                    icon_dest_path = icons_base / icon_hicolor_subpath(icon_src, dims, slug)
+                else:
+                    icon_dest_path = pixmaps_dir / f"{slug}{ext}"
+                txn.clear(icon_dest_path)
+                icon_dest_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(icon_src, icon_dest_path)
+                os.chmod(icon_dest_path, 0o644)
+            icon_value = str(icon_dest_path)
+
+        desktop_content = make_valid_desktop_entry(
+            analysis=analysis,
+            exec_command=build_exec_command(str(wrapper_path), analysis.desktop_meta, exec_path),
+            icon_value=icon_value,
+            slug=slug,
+            env=env,
+        )
+
+        if create_start_menu:
+            apps_dir.mkdir(parents=True, exist_ok=True)
+            start_menu_path = apps_dir / f"{slug}.desktop"
+            start_menu_path.write_text(desktop_content, encoding="utf-8")
+            os.chmod(start_menu_path, 0o644)
+
+        if create_desktop:
+            desktop_dir = detect_desktop_dir(home=home)
+            txn.clear(desktop_shortcut_path(desktop_dir, analysis.app_name, str(wrapper_path)))
+            desktop_shortcut_file = create_desktop_shortcut(
+                desktop_dir, analysis.app_name, desktop_content, env, command=str(wrapper_path)
+            )
+
+        manifest_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "slug": slug,
+            "app_name": analysis.app_name,
+            "version": analysis.version,
+            "archive": str(analysis.archive_path),
+            "opt_dir": str(opt_dir),
+            "wrapper": str(wrapper_path),
+            "icon": str(icon_dest_path) if icon_dest_path else None,
+            "start_menu": str(start_menu_path) if start_menu_path else None,
+            "desktop_shortcut": str(desktop_shortcut_file) if desktop_shortcut_file else None,
+        }
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    except BaseException:
+        txn.rollback()
+        raise
+    txn.commit()
 
     refresh_desktop_caches(apps_dir, icons_base, env, home=home)
 
@@ -1295,7 +1648,7 @@ def install_direct_setup(
         "bin": str(wrapper_path),
         "icon": str(icon_dest_path) if icon_dest_path else "",
         "start_menu": str(start_menu_path) if start_menu_path else "",
-        "desktop_shortcut": str(desktop_shortcut_path) if desktop_shortcut_path else "",
+        "desktop_shortcut": str(desktop_shortcut_file) if desktop_shortcut_file else "",
         "manifest": str(manifest_path),
     }
 
@@ -1346,17 +1699,26 @@ def list_installed_apps(home: Optional[Path] = None) -> list[dict[str, str]]:
 
 def uninstall_app(slug: str, env: DistroInfo, home: Optional[Path] = None, use_pkexec: bool = False) -> bool:
     """Uninstall an install-on-linux-managed application (setup manifest or .deb package)."""
+    if not SLUG_RE.fullmatch(slug):
+        return False
     base_home = home or Path.home()
     manifest_path = base_home / ".local" / "share" / "install-on-linux" / "manifests" / f"{slug}.json"
-    if manifest_path.is_file():
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        opt_dir = data.get("opt_dir")
-        if opt_dir and Path(opt_dir).exists():
-            shutil.rmtree(opt_dir)
-        for key in ("wrapper", "icon", "start_menu", "desktop_shortcut"):
-            val = data.get(key)
-            if val and Path(val).exists():
-                Path(val).unlink()
+    data = _read_manifest(manifest_path)
+    if data is not None:
+        opt_dir = base_home / ".local" / "opt" / slug
+        wrapper = base_home / ".local" / "bin" / slug
+        # Files the user has since replaced with their own are left alone
+        shortcuts = [base_home / ".local" / "share" / "applications" / f"{slug}.desktop"]
+        if data.get("desktop_shortcut"):
+            shortcuts.append(Path(data["desktop_shortcut"]))
+        for shortcut in shortcuts:
+            if _launches(shortcut, str(wrapper)):
+                shortcut.unlink()
+        for icon in _user_icon_files(base_home, slug):
+            icon.unlink(missing_ok=True)
+        if _is_own_wrapper(wrapper, opt_dir):
+            wrapper.unlink()
+        _remove_path(opt_dir)
         manifest_path.unlink()
         refresh_desktop_caches(
             base_home / ".local" / "share" / "applications",
@@ -1367,6 +1729,11 @@ def uninstall_app(slug: str, env: DistroInfo, home: Optional[Path] = None, use_p
         return True
 
     if home is None and env.has_apt:
+        if not is_managed_deb(slug):
+            raise RuntimeError(
+                f"'{slug}' was not installed by Install on Linux, so it was left alone. "
+                "Run 'install-on-linux list' to see the apps it can remove."
+            )
         if os.geteuid() == 0:
             prefix: list[str] = []
         elif use_pkexec and env.has_pkexec:
@@ -1377,17 +1744,9 @@ def uninstall_app(slug: str, env: DistroInfo, home: Optional[Path] = None, use_p
             raise RuntimeError("Root privileges required to uninstall .deb package.")
         res = subprocess.run([*prefix, "apt-get", "remove", "-y", slug], check=False)
         if res.returncode == 0:
-            # Also remove any user-level overrides from an earlier 'setup' install
-            (base_home / ".local" / "share" / "applications" / f"{slug}.desktop").unlink(missing_ok=True)
-            for old_ic in (base_home / ".local" / "share" / "icons" / "hicolor").glob(f"*/apps/{slug}.*"):
-                old_ic.unlink(missing_ok=True)
             if env.desktop_dir.is_dir():
                 for df in env.desktop_dir.glob("*.desktop"):
-                    try:
-                        txt = df.read_text(encoding="utf-8", errors="replace")
-                    except OSError:
-                        continue
-                    if f"Exec=/usr/local/bin/{slug}" in txt:
+                    if _launches(df, f"/usr/local/bin/{slug}"):
                         df.unlink(missing_ok=True)
             refresh_desktop_caches(
                 Path("/usr/share/applications"),
@@ -1458,6 +1817,13 @@ def run_install_or_convert(
             category_override=category_override,
         )
 
+        if analysis.is_source and not exec_override:
+            raise RuntimeError(
+                "This archive looks like source code, not a ready-to-run app. It has to be compiled first. "
+                "Look for a Linux download on the app's website, or re-run with "
+                "--exec <relative/path/inside/tarball> if it does contain a program."
+            )
+
         if exec_override:
             cand = extracted / exec_override
             if not cand.is_file():
@@ -1470,6 +1836,17 @@ def run_install_or_convert(
                 "Could not auto-detect a main executable inside the archive. "
                 "Re-run with --exec <relative/path/inside/tarball>."
             )
+
+        app_arch = detect_app_arch(extracted, exec_path, env.arch)
+        runnable = can_run_arch(app_arch, env.arch)
+        if not runnable and (chosen_mode == "setup" or install_deb):
+            raise RuntimeError(
+                f"This app is built for {app_arch} computers, but this one is {env.arch}. "
+                f"Download the {env.arch} version instead."
+            )
+        notes: list[str] = []
+        if not runnable:
+            notes.append(f"built for {app_arch}, so it can't be installed on this {env.arch} computer")
 
         if icon_override:
             archive_ic = extracted / icon_override
@@ -1501,7 +1878,14 @@ def run_install_or_convert(
             icon_label = ""
 
         if chosen_mode == "deb":
-            deb_dest = output_deb or (archive_path.parent / f"{analysis.slug}_{analysis.version}_{env.arch}.deb")
+            pkg_name = choose_deb_name(analysis.slug)
+            if pkg_name != analysis.slug:
+                notes.append(f"'{analysis.slug}' is already used by other software, so this is '{pkg_name}'")
+                if not analysis.desktop_meta.startup_wm_class:
+                    analysis.desktop_meta.startup_wm_class = analysis.slug
+                analysis.slug = pkg_name
+            pkg_arch = choose_package_arch(app_arch, env.arch)
+            deb_dest = output_deb or (archive_path.parent / f"{analysis.slug}_{analysis.version}_{pkg_arch}.deb")
             built = build_deb_package(
                 extracted_dir=extracted,
                 analysis=analysis,
@@ -1509,6 +1893,7 @@ def run_install_or_convert(
                 icon_choice=icon_choice,
                 output_deb=deb_dest,
                 env=env,
+                pkg_arch=pkg_arch,
             )
             result = {
                 "mode": "deb",
@@ -1519,6 +1904,7 @@ def run_install_or_convert(
                 "exec_rel": str(exec_path.relative_to(extracted)),
                 "icon": icon_label,
                 "desktop_shortcut": "",
+                "note": "; ".join(notes),
             }
             if install_deb:
                 shortcut = install_deb_package(
@@ -1617,16 +2003,22 @@ _SUBCOMMANDS = {"detect", "list", "uninstall", "deb", "setup", "auto", "inspect"
 def main(argv: Optional[list[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     # Allow direct invocation: `install-on-linux myapp.tar.gz [--type setup] [-i]` without typing `auto`
-    if raw_argv and not raw_argv[0].startswith("-") and raw_argv[0] not in _SUBCOMMANDS:
+    # Options may also come first: `install-on-linux --type setup myapp.tar.gz`
+    if raw_argv and raw_argv[0] not in _SUBCOMMANDS | {"-h", "--help"}:
         raw_argv = ["auto", *raw_argv]
-    elif raw_argv and any(not tok.startswith("-") for tok in raw_argv):
-        first_pos = next(tok for tok in raw_argv if not tok.startswith("-"))
-        if first_pos not in _SUBCOMMANDS and "-h" not in raw_argv and "--help" not in raw_argv:
-            raw_argv = ["auto", *raw_argv]
 
     parser = build_arg_parser()
     args = parser.parse_args(raw_argv)
 
+    try:
+        return _run_command(parser, args)
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    """Run the chosen subcommand."""
     if not args.command:
         parser.print_help()
         return 0
@@ -1672,6 +2064,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print(f"Main icon        : {ic_p.relative_to(extracted)}{dim_s}")
             else:
                 print("Main icon        : (not found)")
+            if info.is_source:
+                print("Note             : looks like source code that has to be compiled first")
             if len(info.executables) > 1:
                 print("Other executables:")
                 for ex in info.executables[1:6]:
@@ -1683,52 +2077,48 @@ def main(argv: Optional[list[str]] = None) -> int:
                     print(f"  - {ic_p.relative_to(extracted)}{dim_s}")
         return 0
 
-    try:
-        if args.command == "deb":
-            res = run_install_or_convert(
-                archive_path=args.archive,
-                mode="deb",
-                install_deb=args.install,
-                output_deb=args.output,
-                name_override=args.name,
-                version_override=args.version,
-                exec_override=args.exec_rel,
-                icon_override=args.icon_rel,
-                create_start_menu=not args.no_menu,
-                create_desktop=not args.no_desktop,
-                category_override=args.category,
-            )
-        elif args.command == "setup":
-            res = run_install_or_convert(
-                archive_path=args.archive,
-                mode="setup",
-                install_deb=False,
-                output_deb=None,
-                name_override=args.name,
-                version_override=args.version,
-                exec_override=args.exec_rel,
-                icon_override=args.icon_rel,
-                create_start_menu=not args.no_menu,
-                create_desktop=not args.no_desktop,
-                category_override=args.category,
-            )
-        else:  # auto (default)
-            res = run_install_or_convert(
-                archive_path=args.archive,
-                mode=args.pkg_type,
-                install_deb=args.install,
-                output_deb=args.output,
-                name_override=args.name,
-                version_override=args.version,
-                exec_override=args.exec_rel,
-                icon_override=args.icon_rel,
-                create_start_menu=not args.no_menu,
-                create_desktop=not args.no_desktop,
-                category_override=args.category,
-            )
-    except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
+    if args.command == "deb":
+        res = run_install_or_convert(
+            archive_path=args.archive,
+            mode="deb",
+            install_deb=args.install,
+            output_deb=args.output,
+            name_override=args.name,
+            version_override=args.version,
+            exec_override=args.exec_rel,
+            icon_override=args.icon_rel,
+            create_start_menu=not args.no_menu,
+            create_desktop=not args.no_desktop,
+            category_override=args.category,
+        )
+    elif args.command == "setup":
+        res = run_install_or_convert(
+            archive_path=args.archive,
+            mode="setup",
+            install_deb=False,
+            output_deb=None,
+            name_override=args.name,
+            version_override=args.version,
+            exec_override=args.exec_rel,
+            icon_override=args.icon_rel,
+            create_start_menu=not args.no_menu,
+            create_desktop=not args.no_desktop,
+            category_override=args.category,
+        )
+    else:  # auto (default)
+        res = run_install_or_convert(
+            archive_path=args.archive,
+            mode=args.pkg_type,
+            install_deb=args.install,
+            output_deb=args.output,
+            name_override=args.name,
+            version_override=args.version,
+            exec_override=args.exec_rel,
+            icon_override=args.icon_rel,
+            create_start_menu=not args.no_menu,
+            create_desktop=not args.no_desktop,
+            category_override=args.category,
+        )
 
     print(f"Done! Distro: {env.pretty_name} | Type: {res['mode']}")
     for k, v in res.items():
